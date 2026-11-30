@@ -417,6 +417,25 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
       <button class="btn" id="importBtn" type="button">読み込む</button>
     </div>
     <input type="file" id="importFile" accept=".json,application/json,text/plain" hidden>
+    <h2>クラウド同期</h2>
+    <p class="hint">ログインすると、データをクラウドにも保存して、別の端末と共有できます。ログインしなければ、今まで通りこの端末の中だけに保存されます。</p>
+    <p class="hint">初めてログインする前に、上の『ファイルに書き出す』でバックアップを取ってください。今の端末のデータが同期の元になります。</p>
+    <div id="authLoggedOut" style="display:flex;flex-direction:column;gap:8px">
+      <label class="lbl"><span>メールアドレス</span><input class="field" id="syncEmail" type="email" autocomplete="email" placeholder="メールアドレス"></label>
+      <label class="lbl"><span>パスワード</span><input class="field" id="syncPass" type="password" autocomplete="current-password" placeholder="パスワード"></label>
+      <div class="actions">
+        <button class="btn" id="loginBtn" type="button">ログイン</button>
+        <button class="ghostbtn" id="signupBtn" type="button">新規登録</button>
+      </div>
+      <p class="hint">新規登録では確認メールが届く場合があります。そのときはメール内のリンクを開いてからログインしてください。</p>
+    </div>
+    <div id="authLoggedIn" style="display:none;flex-direction:column;gap:8px">
+      <div class="actions">
+        <button class="ghostbtn" id="syncNowBtn" type="button">今すぐ同期</button>
+        <button class="ghostbtn" id="logoutBtn" type="button">ログアウト</button>
+      </div>
+    </div>
+    <p class="hint" id="syncStatus">未ログイン</p>
   </section>
 </div>
 <div class="overlay" id="editor" hidden>
@@ -457,8 +476,11 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
   var doneOpen = false;
   var saveTimer = null;
   var toastTimer = null;
-  var dbc = null;
-  var uid = null;
+  // Supabase 同期の設定。プロジェクト作成後に Project URL と publishable キーを入れる。
+  // 空のままなら同期は無効になり、今まで通り端末の中だけに保存される。
+  var SUPABASE_URL = "";
+  var SUPABASE_PUBLISHABLE_KEY = "";
+  var AUTH_KEY = "yarukoto-auth-v1";
 
   function $(s){ return document.querySelector(s); }
   function esc(s){
@@ -479,7 +501,7 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
   function addDays(n){ var d = today0(); d.setDate(d.getDate()+n); return ymd(d); }
 
   function seed(){
-    return {
+    return normalize({
       cats: ["就活","卒論","授業",INBOX],
       tasks: [
         {id:genId()+"a", title:"例:ESの下書きを作る", cat:"就活", due:addDays(3), done:false, created:1},
@@ -491,19 +513,184 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
       recDone: [],
       notifyCats: [],
       updatedAt: 0
+    });
+  }
+  // ---- state v3 のマージ処理（merge.js と同じ規則） ----
+  // recMarks / catMeta / notifyMeta は「キーごとの時刻つき記録」で、
+  // recDone / cats / notifyCats の配列はそこから導出する表示用。
+  function itemU(it){
+    if (typeof it.u === "number") return it.u;
+    if (typeof it.doneAt === "number" && it.doneAt) return it.doneAt;
+    if (typeof it.created === "number") return it.created;
+    return 0;
+  }
+  function mergeItems(aItems, bItems, tombstones){
+    var byId = {};
+    var order = [];
+    function consider(it){
+      if (!it || !it.id) return;
+      var cur = byId[it.id];
+      if (!cur) { byId[it.id] = it; order.push(it.id); return; }
+      var uNew = itemU(it), uCur = itemU(cur);
+      if (uNew > uCur) byId[it.id] = it;
+      else if (uNew === uCur && (it.doneAt || 0) > (cur.doneAt || 0)) byId[it.id] = it;
+    }
+    (aItems || []).forEach(consider);
+    (bItems || []).forEach(consider);
+    var out = [];
+    order.forEach(function (id){
+      var it = byId[id];
+      var delAt = tombstones ? tombstones[id] : undefined;
+      if (typeof delAt === "number" && delAt >= itemU(it)) return;
+      out.push(it);
+    });
+    return out;
+  }
+  function mergeTombstones(aT, bT, now){
+    var out = {};
+    var cutoff = (typeof now === "number" ? now : Date.now()) - 90 * 24 * 60 * 60 * 1000;
+    [aT || {}, bT || {}].forEach(function (t){
+      Object.keys(t).forEach(function (id){
+        var v = t[id];
+        if (typeof v !== "number" || v < cutoff) return;
+        if (typeof out[id] !== "number" || v > out[id]) out[id] = v;
+      });
+    });
+    return out;
+  }
+  function mergeRegister(aR, bR){
+    var out = {};
+    [aR || {}, bR || {}].forEach(function (r){
+      Object.keys(r).forEach(function (k){
+        var v = r[k];
+        if (!v || typeof v.u !== "number") return;
+        var cur = out[k];
+        if (!cur || v.u > cur.u) out[k] = v;
+      });
+    });
+    return out;
+  }
+  function recMarksFromLegacy(recDone){
+    var out = {};
+    (recDone || []).forEach(function (k){ out[k] = { done: true, u: 0 }; });
+    return out;
+  }
+  function catMetaFromLegacy(cats){
+    var out = {};
+    (cats || []).forEach(function (name){ out[name] = { deleted: false, u: 0 }; });
+    return out;
+  }
+  function notifyMetaFromLegacy(notifyCats){
+    var out = {};
+    (notifyCats || []).forEach(function (name){ out[name] = { on: true, u: 0 }; });
+    return out;
+  }
+  function normalizeState(s, now){
+    s = s || {};
+    var recMarks = mergeRegister(recMarksFromLegacy(s.recDone), s.recMarks);
+    var catMeta = mergeRegister(catMetaFromLegacy(s.cats), s.catMeta);
+    var notifyMeta = mergeRegister(notifyMetaFromLegacy(s.notifyCats), s.notifyMeta);
+    var cutoffDay = new Date((typeof now === "number" ? now : Date.now()) - 90 * 24 * 60 * 60 * 1000);
+    Object.keys(recMarks).forEach(function (k){
+      var at = k.lastIndexOf("@");
+      if (at < 0) return;
+      var d = new Date(k.slice(at + 1) + "T00:00:00");
+      if (!isNaN(d.getTime()) && d < cutoffDay && !(recMarks[k] && recMarks[k].done)) delete recMarks[k];
+    });
+    var catOrder = [];
+    [s.cats || [], Object.keys(catMeta)].forEach(function (list){
+      list.forEach(function (name){ if (catOrder.indexOf(name) < 0) catOrder.push(name); });
+    });
+    var cats = catOrder.filter(function (name){
+      var m = catMeta[name];
+      return m && !m.deleted;
+    });
+    var recDone = Object.keys(recMarks).filter(function (k){ return recMarks[k].done; });
+    var notifyCats = Object.keys(notifyMeta).filter(function (name){ return notifyMeta[name].on; });
+    return {
+      cats: cats,
+      tasks: Array.isArray(s.tasks) ? s.tasks.slice() : [],
+      recurring: Array.isArray(s.recurring) ? s.recurring.slice() : [],
+      recDone: recDone,
+      notifyCats: notifyCats,
+      recMarks: recMarks,
+      catMeta: catMeta,
+      notifyMeta: notifyMeta,
+      tombstones: mergeTombstones(s.tombstones, null, now),
+      syncEpoch: typeof s.syncEpoch === "number" ? s.syncEpoch : 0,
+      updatedAt: s.updatedAt || 0
     };
   }
-  function normalize(d){
-    var s = {
-      cats: Array.isArray(d.cats) ? d.cats.slice() : [],
-      tasks: Array.isArray(d.tasks) ? d.tasks.slice() : [],
-      recurring: Array.isArray(d.recurring) ? d.recurring.slice() : [],
-      recDone: Array.isArray(d.recDone) ? d.recDone.slice() : [],
-      notifyCats: Array.isArray(d.notifyCats) ? d.notifyCats.slice() : [],
-      updatedAt: d.updatedAt || 0
+  function mergeStates(a, b, now){
+    a = a || {};
+    b = b || {};
+    var ea = typeof a.syncEpoch === "number" ? a.syncEpoch : 0;
+    var eb = typeof b.syncEpoch === "number" ? b.syncEpoch : 0;
+    if (ea !== eb) return normalizeState(ea > eb ? a : b, now);
+    var na = normalizeState(a, now);
+    var nb = normalizeState(b, now);
+    var tombstones = mergeTombstones(na.tombstones, nb.tombstones, now);
+    var tasks = mergeItems(na.tasks, nb.tasks, tombstones);
+    var recurring = mergeItems(na.recurring, nb.recurring, tombstones);
+    [tasks, recurring].forEach(function (items){
+      items.forEach(function (it){
+        var delAt = tombstones[it.id];
+        if (typeof delAt === "number" && itemU(it) > delAt) delete tombstones[it.id];
+      });
+    });
+    var merged = {
+      cats: na.cats.concat(nb.cats.filter(function (c){ return na.cats.indexOf(c) < 0; })),
+      tasks: tasks,
+      recurring: recurring,
+      recDone: na.recDone,
+      notifyCats: na.notifyCats,
+      recMarks: mergeRegister(na.recMarks, nb.recMarks),
+      catMeta: mergeRegister(na.catMeta, nb.catMeta),
+      notifyMeta: mergeRegister(na.notifyMeta, nb.notifyMeta),
+      tombstones: tombstones,
+      syncEpoch: ea,
+      updatedAt: Math.max(na.updatedAt || 0, nb.updatedAt || 0)
     };
-    if (s.cats.indexOf(INBOX) < 0) s.cats.push(INBOX);
+    return normalizeState(merged, now);
+  }
+  // JSON読み込み用: 読み込んだデータを権威あるスナップショットにする
+  function makeImportState(imported, now){
+    var t = typeof now === "number" ? now : Date.now();
+    var s = normalizeState(imported, t);
+    s.tasks.forEach(function (it){ it.u = t; });
+    s.recurring.forEach(function (it){ it.u = t; });
+    Object.keys(s.recMarks).forEach(function (k){ s.recMarks[k].u = t; });
+    Object.keys(s.catMeta).forEach(function (k){ s.catMeta[k].u = t; });
+    Object.keys(s.notifyMeta).forEach(function (k){ s.notifyMeta[k].u = t; });
+    s.tombstones = {};
+    s.syncEpoch = t;
+    s.updatedAt = t;
     return s;
+  }
+  function normalize(d){
+    var s = normalizeState(d || {});
+    if (s.cats.indexOf(INBOX) < 0){
+      s.catMeta[INBOX] = {deleted: false, u: 0};
+      s.cats.push(INBOX);
+    }
+    return s;
+  }
+  // レジスタが正。配列(recDone/cats/notifyCats)をレジスタから作り直す。
+  function syncDerived(){
+    if(!state) return;
+    var n = normalizeState(state);
+    state.cats = n.cats;
+    state.recDone = n.recDone;
+    state.notifyCats = n.notifyCats;
+    state.recMarks = n.recMarks;
+    state.catMeta = n.catMeta;
+    state.notifyMeta = n.notifyMeta;
+    state.tombstones = n.tombstones;
+    state.syncEpoch = n.syncEpoch;
+    if (state.cats.indexOf(INBOX) < 0){
+      state.catMeta[INBOX] = {deleted: false, u: 0};
+      state.cats.push(INBOX);
+    }
   }
   function loadLocal(){
     try{
@@ -516,16 +703,167 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
   }
   function save(){
     state.updatedAt = Date.now();
+    syncDerived();
     saveLocal();
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveDb, 400);
+    scheduleSync();
   }
-  function saveDb(){
-    if(!dbc || !uid) return;
+
+  // ---- Supabase 同期（未設定・未ログインなら何もしない） ----
+  var session = null;
+  var syncTimer = null;
+  var syncRunning = false;
+  var syncQueued = false;
+  var lastSyncAt = 0;
+
+  function syncConfigured(){ return !!(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY); }
+  function loadSession(){
     try{
-      var p = dbc.collection("data/users/"+uid).doc("todo").set(state);
-      if(p && p.catch) p.catch(function(){});
+      var r = localStorage.getItem(AUTH_KEY);
+      session = r ? JSON.parse(r) : null;
+      if(!session || !session.access_token || !session.user_id) session = null;
+    }catch(e){ session = null; }
+  }
+  function storeSession(){
+    try{
+      if(session) localStorage.setItem(AUTH_KEY, JSON.stringify(session));
+      else localStorage.removeItem(AUTH_KEY);
     }catch(e){}
+  }
+  function setSessionFromAuth(j, email){
+    session = {
+      access_token: j.access_token,
+      refresh_token: j.refresh_token || "",
+      expires_at: Date.now() + (j.expires_in ? j.expires_in * 1000 : 3600000),
+      user_id: j.user ? j.user.id : "",
+      email: email || (j.user && j.user.email) || ""
+    };
+    storeSession();
+  }
+  function syncStatusText(){
+    if(!syncConfigured()) return "同期は未設定です";
+    if(!session) return "未ログイン";
+    if(lastSyncAt){
+      var d = new Date(lastSyncAt);
+      return "同期済み " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + "（" + session.email + "）";
+    }
+    return "ログイン中（" + session.email + "）";
+  }
+  function renderAuthUI(){
+    var st = $("#syncStatus");
+    if(st) st.textContent = syncStatusText();
+    var out = $("#authLoggedOut"), inn = $("#authLoggedIn");
+    if(out) out.style.display = session ? "none" : "flex";
+    if(inn) inn.style.display = session ? "flex" : "none";
+    var em = $("#syncEmail");
+    if(em && session && !em.value) em.value = session.email || "";
+  }
+  function authPost(path, body){
+    return fetch(SUPABASE_URL + path, {
+      method: "POST",
+      headers: {"apikey": SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json"},
+      body: JSON.stringify(body)
+    }).then(function(r){
+      return r.json().then(function(j){
+        if(!r.ok){ var e = new Error((j && (j.msg || j.message || j.error_description || j.error)) || ("HTTP " + r.status)); e.status = r.status; throw e; }
+        return j;
+      }, function(){ var e2 = new Error("HTTP " + r.status); e2.status = r.status; throw e2; });
+    });
+  }
+  function refreshSession(){
+    if(!session || !session.refresh_token) return Promise.resolve(false);
+    return authPost("/auth/v1/token?grant_type=refresh_token", {refresh_token: session.refresh_token}).then(function(j){
+      setSessionFromAuth(j, session.email);
+      return true;
+    }, function(err){
+      if(err && (err.status === 400 || err.status === 401)){
+        session = null;
+        storeSession();
+        renderAuthUI();
+      }
+      return false;
+    });
+  }
+  function ensureSession(){
+    if(!session) return Promise.resolve(false);
+    if(session.expires_at && session.expires_at > Date.now() + 30000) return Promise.resolve(true);
+    return refreshSession();
+  }
+  function restHeaders(){
+    var h = {
+      "apikey": SUPABASE_PUBLISHABLE_KEY,
+      "Authorization": "Bearer " + session.access_token,
+      "Content-Type": "application/json"
+    };
+    return h;
+  }
+  function pullRemote(){
+    var url = SUPABASE_URL + "/rest/v1/yarukoto_state?select=data&user_id=eq." + encodeURIComponent(session.user_id);
+    return fetch(url, {headers: restHeaders()}).then(function(r){
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function(rows){
+      if(!rows || !rows.length || !rows[0].data) return null;
+      return rows[0].data;
+    });
+  }
+  function pushRemote(){
+    var h = restHeaders();
+    h["Prefer"] = "resolution=merge-duplicates,return=minimal";
+    return fetch(SUPABASE_URL + "/rest/v1/yarukoto_state", {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({user_id: session.user_id, data: state, updated_at: state.updatedAt})
+    }).then(function(r){
+      if(!r.ok) throw new Error("HTTP " + r.status);
+    });
+  }
+  function scheduleSync(){
+    if(!syncConfigured() || !session) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(function(){ syncNow(); }, 800);
+  }
+  function syncNow(){
+    if(!syncConfigured() || !session) return;
+    if(typeof navigator !== "undefined" && navigator.onLine === false){
+      var st0 = $("#syncStatus");
+      if(st0) st0.textContent = "オフライン（つながったら同期します）";
+      return;
+    }
+    if(syncRunning){ syncQueued = true; return; }
+    syncRunning = true;
+    var synced = false;
+    ensureSession().then(function(ok){
+      if(!ok) return null;
+      return pullRemote().then(function(remote){
+        if(!remote) return pushRemote();
+        if(!state.updatedAt){
+          state = normalizeState(remote);
+          saveLocal();
+          render();
+          return null;
+        }
+        var before = JSON.stringify(state);
+        var merged = mergeStates(state, remote);
+        if(JSON.stringify(merged) !== before){
+          state = merged;
+          saveLocal();
+          render();
+        }
+        if(JSON.stringify(merged) !== JSON.stringify(normalizeState(remote))){
+          return pushRemote();
+        }
+        return null;
+      }).then(function(){ synced = true; });
+    }).then(function(){
+      if(session && synced){ lastSyncAt = Date.now(); }
+      renderAuthUI();
+    }, function(){
+      var st = $("#syncStatus");
+      if(st && session) st.textContent = "同期できませんでした（あとで自動で再試行します）";
+    }).then(function(){
+      syncRunning = false;
+      if(syncQueued){ syncQueued = false; syncNow(); }
+    });
   }
   function toast(msg){
     var t = $("#toast");
@@ -796,13 +1134,13 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
     if($("#repeat").checked){
       var days = [].slice.call(document.querySelectorAll("#repDays input:checked")).map(function(i){ return Number(i.value); });
       if(!days.length){ toast("くりかえす曜日を選んでください"); return; }
-      state.recurring.push({id: genId(), title: title, cat: $("#cat").value || INBOX, days: days, start: ymd(today0()), time: $("#time").value || "", note: $("#note").value.trim()});
+      state.recurring.push({id: genId(), u: Date.now(), title: title, cat: $("#cat").value || INBOX, days: days, start: ymd(today0()), time: $("#time").value || "", note: $("#note").value.trim()});
       $("#repeat").checked = false;
       setRepeat(false);
       toast("毎週"+dayNames(days)+"のくりかえしを追加しました");
     }else{
       state.tasks.push({
-        id: genId(), title: title, note: $("#note").value.trim(), cat: $("#cat").value || INBOX,
+        id: genId(), u: Date.now(), title: title, note: $("#note").value.trim(), cat: $("#cat").value || INBOX,
         due:$("#due").value || "", time: $("#due").value ? ($("#time").value || "") : "", done: false, created: Date.now()
       });
     }
@@ -842,9 +1180,18 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
     state.recurring.forEach(function(r){
       if(r.id !== rid) return;
       r.end = state.recDone.indexOf(rid+"@"+tsd) >= 0 ? tsd : ymd(new Date(yd.getFullYear(), yd.getMonth(), yd.getDate()));
+      r.u = Date.now();
     });
     // nothing was ever scheduled: drop it completely
-    state.recurring = state.recurring.filter(function(r){ return !(r.id === rid && r.end < r.start); });
+    var droppedRec = false;
+    state.recurring = state.recurring.filter(function(r){
+      if(r.id === rid && r.end < r.start){ droppedRec = true; return false; }
+      return true;
+    });
+    if(droppedRec){
+      if(!state.tombstones) state.tombstones = {};
+      state.tombstones[rid] = Date.now();
+    }
     save(); render();
     toast("くりかえしをやめました。過去の記録は残ります");
   });
@@ -857,10 +1204,14 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
       render();
     }else if(b.dataset.delcat){
       var name = b.dataset.delcat;
-      state.tasks.forEach(function(t){ if(t.cat === name) t.cat = INBOX; });
-      state.recurring.forEach(function(r){ if(r.cat === name) r.cat = INBOX; });
-      state.cats = state.cats.filter(function(c){ return c !== name; });
-      state.notifyCats = state.notifyCats.filter(function(c){ return c !== name; });
+      var nowDel = Date.now();
+      state.tasks.forEach(function(t){ if(t.cat === name){ t.cat = INBOX; t.u = nowDel; } });
+      state.recurring.forEach(function(r){ if(r.cat === name){ r.cat = INBOX; r.u = nowDel; } });
+      if(!state.catMeta) state.catMeta = {};
+      if(!state.notifyMeta) state.notifyMeta = {};
+      state.catMeta[name] = {deleted: true, u: nowDel};
+      state.notifyMeta[name] = {on: false, u: nowDel};
+      // cats / notifyCats の配列は save() 内の syncDerived() がレジスタから作り直す
       if(active === name) active = "all";
       save(); render();
       toast("「"+name+"」を削除しました。中のやることは「"+INBOX+"」に移しました");
@@ -905,6 +1256,8 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
     if(!name) return;
     if(state.cats.indexOf(name) >= 0){ toast("「"+name+"」はすでにあります"); return; }
     state.cats.splice(state.cats.length - 1, 0, name); // keep INBOX last
+    if(!state.catMeta) state.catMeta = {};
+    state.catMeta[name] = {deleted: false, u: Date.now()};
     active = name;
     $("#newCat").value = "";
     $("#catForm").hidden = true;
@@ -949,7 +1302,7 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
       var days = [].slice.call(document.querySelectorAll("#eDays input:checked")).map(function(i){ return Number(i.value); });
       if(!days.length){ toast("くりかえす曜日を選んでください"); return; }
       state.recurring.forEach(function(r){
-        if(r.id === editing.id){ r.title = title; r.note = note; r.cat = cat; r.days = days; r.time = time; }
+        if(r.id === editing.id){ r.title = title; r.note = note; r.cat = cat; r.days = days; r.time = time; r.u = Date.now(); }
       });
     }else{
       state.tasks.forEach(function(t){
@@ -957,6 +1310,7 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
           t.title = title; t.note = note; t.cat = cat;
           t.due = $("#eDue").value || "";
           t.time = t.due ? time : "";
+          t.u = Date.now();
         }
       });
     }
@@ -977,8 +1331,8 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
     }
     if(id.indexOf("@") > 0){
       if(b.dataset.act === "toggle"){
-        var k = state.recDone.indexOf(id);
-        if(k >= 0) state.recDone.splice(k, 1); else state.recDone.push(id);
+        if(!state.recMarks) state.recMarks = {};
+        state.recMarks[id] = {done: state.recDone.indexOf(id) < 0, u: Date.now()};
         save(); render();
       }
       return;
@@ -988,7 +1342,10 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
     if(b.dataset.act === "toggle"){
       t.done = !t.done;
       t.doneAt = t.done ? Date.now() : 0;
+      t.u = Date.now();
     }else if(b.dataset.act === "del"){
+      if(!state.tombstones) state.tombstones = {};
+      state.tombstones[id] = Date.now();
       state.tasks = state.tasks.filter(function(x){ return x.id !== id; });
     }
     save(); render();
@@ -1037,7 +1394,9 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
       toast("やることリストのデータではないようです");
       return;
     }
-    state = normalize(d);
+    if(!confirm("読み込むと、今のデータも同期先のデータも、読み込んだ内容に置き換わります。別の端末で追加したタスクも消えることがあります。先に『ファイルに書き出す』でバックアップを取ることをおすすめします。続けますか？")) return;
+    // 読み込みは権威ある置き換え(syncEpoch)。save() 経由でサーバーへも反映される
+    state = makeImportState(d);
     save();
     render();
     $("#importText").value = "";
@@ -1061,6 +1420,54 @@ details.finished ul.list{border:0;border-top:1px solid var(--line);box-shadow:no
   // storage: show local data first, then switch to saved data when it is newer
   state = loadLocal() || seed();
   render();
+
+  // sync: セッションがあれば起動時にサーバーとマージする
+  loadSession();
+  renderAuthUI();
+  if(session) syncNow();
+  window.addEventListener("online", function(){ syncNow(); });
+  document.addEventListener("visibilitychange", function(){ if(!document.hidden) syncNow(); });
+
+  $("#loginBtn").addEventListener("click", function(){
+    if(!syncConfigured()){ toast("同期は未設定です"); return; }
+    var email = $("#syncEmail").value.trim(), pass = $("#syncPass").value;
+    if(!email || !pass){ toast("メールアドレスとパスワードを入れてください"); return; }
+    authPost("/auth/v1/token?grant_type=password", {email: email, password: pass}).then(function(j){
+      setSessionFromAuth(j, email);
+      $("#syncPass").value = "";
+      renderAuthUI();
+      toast("ログインしました");
+      syncNow();
+    }, function(err){
+      toast("ログインできませんでした: " + (err && err.message ? err.message : err));
+    });
+  });
+  $("#signupBtn").addEventListener("click", function(){
+    if(!syncConfigured()){ toast("同期は未設定です"); return; }
+    var email = $("#syncEmail").value.trim(), pass = $("#syncPass").value;
+    if(!email || !pass){ toast("メールアドレスとパスワードを入れてください"); return; }
+    authPost("/auth/v1/signup", {email: email, password: pass}).then(function(j){
+      if(j && j.access_token){
+        setSessionFromAuth(j, email);
+        $("#syncPass").value = "";
+        renderAuthUI();
+        toast("登録してログインしました");
+        syncNow();
+      }else{
+        toast("確認メールを送りました。メール内のリンクを開いてからログインしてください");
+      }
+    }, function(err){
+      toast("登録できませんでした: " + (err && err.message ? err.message : err));
+    });
+  });
+  $("#logoutBtn").addEventListener("click", function(){
+    session = null;
+    storeSession();
+    lastSyncAt = 0;
+    renderAuthUI();
+    toast("ログアウトしました（この端末のデータは残ります）");
+  });
+  $("#syncNowBtn").addEventListener("click", function(){ syncNow(); });
 
   if("serviceWorker" in navigator){
     window.addEventListener("load", function(){
