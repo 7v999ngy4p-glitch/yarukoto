@@ -1,5 +1,5 @@
 // やることリスト: offline cache. Bump CACHE when the app files change.
-const CACHE = "yarukoto-v1";
+const CACHE = "yarukoto-v3";
 const ASSETS = [
   "./",
   "./index.html",
